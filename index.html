@@ -31,7 +31,7 @@
 </div>
 
 <script type="module">
-const LIB = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@' + (new URLSearchParams(location.search).get('v') || '3.8.1');
+const LIB = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1';
 // BEN2 (MIT, sucessor do BiRefNet, muito bom em cabelo) na GPU do Mac.
 // O BiRefNet completo estoura o limite de WebGPU do M1. Sem GPU cai pro BiRefNet lite.
 const MODELO_GPU = { id: 'onnx-community/BEN2-ONNX', device: 'webgpu', dtype: 'fp16' };

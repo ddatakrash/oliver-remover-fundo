@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<title>Oliver Remover Fundo</title>
+<meta name="robots" content="noindex">
+<meta charset="utf-8">
+<style>
+  :root { color-scheme: light dark; }
+  body { margin: 0; font: 12px/1.4 Inter, -apple-system, system-ui, sans-serif; color: var(--figma-color-text, #222); background: var(--figma-color-bg, #fff); }
+  #box { padding: 16px 16px 0; }
+  #st { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bar { height: 4px; margin-top: 10px; border-radius: 2px; background: var(--figma-color-bg-tertiary, #e6e6e6); overflow: hidden; }
+  .bar i { display: block; height: 100%; width: 0; background: #ec7000; transition: width .2s; }
+  .bar.ind i { width: 30%; animation: ind 1.1s infinite ease-in-out; }
+  @keyframes ind { 0% { margin-left: -30%; } 100% { margin-left: 100%; } }
+  /* modo teste (fora do Figma) */
+  #teste { padding: 16px; }
+  #teste .lado { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 12px; }
+  #teste img { max-width: 46vw; max-height: 70vh; background: repeating-conic-gradient(#ccc 0 25%, #fff 0 50%) 0 0/20px 20px; }
+</style>
+</head>
+<body>
+<div id="box">
+  <div id="st">Preparando…</div>
+  <div class="bar ind" id="bar"><i id="pb"></i></div>
+</div>
+<div id="teste" hidden>
+  <input type="file" id="arq" accept="image/*" multiple>
+  <div id="tempo"></div>
+  <div class="lado" id="saida"></div>
+</div>
+
+<script type="module">
+const LIB = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@' + (new URLSearchParams(location.search).get('v') || '3.8.1');
+// BEN2 (MIT, sucessor do BiRefNet, muito bom em cabelo) na GPU do Mac.
+// O BiRefNet completo estoura o limite de WebGPU do M1. Sem GPU cai pro BiRefNet lite.
+const MODELO_GPU = { id: 'onnx-community/BEN2-ONNX', device: 'webgpu', dtype: 'fp16' };
+const MODELO_CPU = { id: 'onnx-community/BiRefNet_lite-ONNX', device: 'wasm', dtype: 'fp32' };
+
+const dentroDoFigma = window.parent !== window;
+const $ = (id) => document.getElementById(id);
+const status = (t) => { $('st').textContent = t; };
+const progresso = (p) => {
+  if (p == null) { $('bar').classList.add('ind'); return; }
+  $('bar').classList.remove('ind'); $('pb').style.width = Math.round(p) + '%';
+};
+// Página hospedada (GitHub Pages) dentro do iframe do plugin: o Figma exige pluginId
+const enviar = (m) => parent.postMessage({ pluginMessage: m, pluginId: '*' }, '*');
+
+let modelo, processador;
+// teste: ?m=onnx-community/BEN2-ONNX&d=webgpu&t=fp16
+const Q = new URLSearchParams(location.search);
+const MODELO_TESTE = Q.get('m') ? { id: Q.get('m'), device: Q.get('d') || 'webgpu', dtype: Q.get('t') || 'fp16' } : null;
+
+async function carregarModelo() {
+  if (modelo) return;
+  const { AutoModel, AutoProcessor, env } = await import(LIB);
+  env.allowLocalModels = false;
+  let cfg = MODELO_CPU;
+  if (navigator.gpu) {
+    try {
+      const ad = await navigator.gpu.requestAdapter();
+      if (ad && ad.features.has('shader-f16')) cfg = MODELO_GPU;
+    } catch (e) {}
+  }
+  if (MODELO_TESTE) cfg = MODELO_TESTE;
+  const baixando = {};
+  const progress_callback = (p) => {
+    if (p.status === 'progress' && p.total > 5e6) {
+      baixando[p.file] = p;
+      const tot = Object.values(baixando).reduce((s, x) => s + x.total, 0);
+      const fei = Object.values(baixando).reduce((s, x) => s + x.loaded, 0);
+      status(`Baixando o modelo (só na 1ª vez)… ${Math.round(fei / 1e6)} de ${Math.round(tot / 1e6)} MB`);
+      progresso((fei / tot) * 100);
+    }
+  };
+  status('Carregando o modelo…');
+  try {
+    modelo = await AutoModel.from_pretrained(cfg.id, { device: cfg.device, dtype: cfg.dtype, progress_callback });
+    processador = await AutoProcessor.from_pretrained(cfg.id);
+  } catch (e) {
+    if (cfg === MODELO_CPU) throw e;
+    console.warn('GPU falhou, indo pro modelo leve', e);
+    cfg = MODELO_CPU;
+    modelo = await AutoModel.from_pretrained(cfg.id, { device: cfg.device, dtype: cfg.dtype, progress_callback });
+    processador = await AutoProcessor.from_pretrained(cfg.id);
+  }
+  console.log('modelo', cfg.id, cfg.device);
+}
+
+// ---------- recorte ----------
+async function removerFundo(bytes) {
+  const { RawImage } = await import(LIB);
+  const bmp = await createImageBitmap(new Blob([bytes]));
+  const W = bmp.width, H = bmp.height;
+
+  const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+  const cx = cv.getContext('2d', { willReadFrequently: true });
+  cx.drawImage(bmp, 0, 0);
+  const orig = cx.getImageData(0, 0, W, H);
+
+  // entrada do modelo: 1024x1024 redimensionado com qualidade
+  const S = 1024;
+  const cs = document.createElement('canvas'); cs.width = S; cs.height = S;
+  const sx = cs.getContext('2d', { willReadFrequently: true });
+  sx.imageSmoothingQuality = 'high';
+  sx.drawImage(bmp, 0, 0, S, S);
+  const small = sx.getImageData(0, 0, S, S).data;
+  const rgb = new Uint8ClampedArray(S * S * 3);
+  for (let i = 0, j = 0; i < small.length; i += 4, j += 3) { rgb[j] = small[i]; rgb[j + 1] = small[i + 1]; rgb[j + 2] = small[i + 2]; }
+  const T = [performance.now()];
+  const { pixel_values } = await processador(new RawImage(rgb, S, S, 3));
+  T.push(performance.now());
+  const nomeEntrada = modelo.sessions.model.inputNames[0];
+  const saidas = await modelo({ [nomeEntrada]: pixel_values });
+  let t = Object.values(saidas)[0].to('float32');
+  const td = t.data;
+  let mn = Infinity, mx = -Infinity;
+  for (let i = 0; i < td.length; i++) { if (td[i] < mn) mn = td[i]; if (td[i] > mx) mx = td[i]; }
+  if (mn < -0.01 || mx > 1.01) t = t.sigmoid(); // saída em logits
+  const m = t.mul(255).to('uint8').data; // S*S (primeira imagem/canal)
+  T.push(performance.now());
+
+  // máscara -> tamanho original (interpolação suave do canvas)
+  const mc = document.createElement('canvas'); mc.width = S; mc.height = S;
+  const mctx = mc.getContext('2d');
+  const md = mctx.createImageData(S, S);
+  for (let i = 0; i < S * S; i++) { const v = m[i]; md.data[4 * i] = v; md.data[4 * i + 1] = v; md.data[4 * i + 2] = v; md.data[4 * i + 3] = 255; }
+  mctx.putImageData(md, 0, 0);
+  const big = document.createElement('canvas'); big.width = W; big.height = H;
+  const bx = big.getContext('2d', { willReadFrequently: true });
+  bx.imageSmoothingQuality = 'high';
+  bx.drawImage(mc, 0, 0, W, H);
+  const bigd = bx.getImageData(0, 0, W, H).data;
+
+  const N = W * H;
+  const a = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    let v = bigd[4 * i] / 255;
+    if (v < 0.012) v = 0; else if (v > 0.988) v = 1; // limpa halo fantasma
+    a[i] = v;
+  }
+
+  // cor das bordas sem "sangrar" o fundo (blur-fusion, o mesmo refino do BiRefNet)
+  const out = new Uint8ClampedArray(N * 4);
+  T.push(performance.now());
+  refinarCor(orig.data, a, W, H, out);
+  T.push(performance.now());
+  for (let i = 0; i < N; i++) out[4 * i + 3] = Math.round(a[i] * 255);
+
+  cx.putImageData(new ImageData(out, W, H), 0, 0);
+  const blob = await new Promise((r) => cv.toBlob(r, 'image/png'));
+  T.push(performance.now());
+  window.__tempos = T.slice(1).map((t, i) => Math.round(t - T[i])); // [pre, modelo, mascara, refino, png]
+  console.log('tempos', window.__tempos);
+  return new Uint8Array(await blob.arrayBuffer());
+}
+
+function boxBlur(src, w, h, r, dst, tmp) {
+  // média em janela (2r+1), horizontal depois vertical, bordas pela média do que cabe
+  for (let y = 0; y < h; y++) {
+    const o = y * w; let s = 0, c = 0;
+    for (let x = 0; x <= Math.min(r, w - 1); x++) { s += src[o + x]; c++; }
+    for (let x = 0; x < w; x++) {
+      tmp[o + x] = s / c;
+      const add = x + r + 1, rem = x - r;
+      if (add < w) { s += src[o + add]; c++; }
+      if (rem >= 0) { s -= src[o + rem]; c--; }
+    }
+  }
+  for (let x = 0; x < w; x++) {
+    let s = 0, c = 0;
+    for (let y = 0; y <= Math.min(r, h - 1); y++) { s += tmp[y * w + x]; c++; }
+    for (let y = 0; y < h; y++) {
+      dst[y * w + x] = s / c;
+      const add = y + r + 1, rem = y - r;
+      if (add < h) { s += tmp[add * w + x]; c++; }
+      if (rem >= 0) { s -= tmp[rem * w + x]; c--; }
+    }
+  }
+}
+
+function refinarCor(px, a, W, H, out) {
+  const N = W * H;
+  const esc = Math.max(0.5, Math.max(W, H) / 1024);
+  const R1 = Math.max(2, Math.round(45 * esc)), R2 = Math.max(1, Math.round(3 * esc));
+  const tmp = new Float32Array(N), t1 = new Float32Array(N), t2 = new Float32Array(N);
+  const I = new Float32Array(N), bF = new Float32Array(N), bB = new Float32Array(N), F1 = new Float32Array(N);
+  const ba1 = new Float32Array(N), ba2 = new Float32Array(N);
+  boxBlur(a, W, H, R1, ba1, tmp);
+  boxBlur(a, W, H, R2, ba2, tmp);
+  for (let ch = 0; ch < 3; ch++) {
+    for (let i = 0; i < N; i++) I[i] = px[4 * i + ch] / 255;
+    // passo 1: F = B = imagem, janela grande
+    for (let i = 0; i < N; i++) { t1[i] = I[i] * a[i]; t2[i] = I[i] * (1 - a[i]); }
+    boxBlur(t1, W, H, R1, bF, tmp);
+    boxBlur(t2, W, H, R1, bB, tmp);
+    for (let i = 0; i < N; i++) {
+      const f = bF[i] / (ba1[i] + 1e-5), b = bB[i] / (1 - ba1[i] + 1e-5), ai = a[i];
+      bB[i] = b;
+      const v = f + ai * (I[i] - ai * f - (1 - ai) * b);
+      F1[i] = v < 0 ? 0 : v > 1 ? 1 : v;
+    }
+    // passo 2: refina com janela pequena
+    for (let i = 0; i < N; i++) { t1[i] = F1[i] * a[i]; t2[i] = bB[i] * (1 - a[i]); }
+    boxBlur(t1, W, H, R2, bF, tmp);
+    boxBlur(t2, W, H, R2, F1, tmp); // reaproveita F1 como blur de B
+    for (let i = 0; i < N; i++) {
+      const ai = a[i];
+      let v;
+      if (ai >= 1) v = I[i];
+      else {
+        const f = bF[i] / (ba2[i] + 1e-5), b = F1[i] / (1 - ba2[i] + 1e-5);
+        v = f + ai * (I[i] - ai * f - (1 - ai) * b);
+      }
+      out[4 * i + ch] = Math.round((v < 0 ? 0 : v > 1 ? 1 : v) * 255);
+    }
+  }
+}
+
+// ---------- Figma ----------
+async function rodarJobs(jobs) {
+  try {
+    await carregarModelo();
+    for (let k = 0; k < jobs.length; k++) {
+      status(jobs.length > 1 ? `Removendo o fundo… ${k + 1} de ${jobs.length}` : 'Removendo o fundo…');
+      progresso(null);
+      const bytes = await removerFundo(jobs[k].bytes);
+      enviar({ type: 'result', hash: jobs[k].hash, bytes });
+    }
+    enviar({ type: 'done' });
+  } catch (e) {
+    console.error(e);
+    enviar({ type: 'error', message: (e && e.message) || String(e) });
+  }
+}
+
+if (dentroDoFigma) {
+  window.onmessage = (e) => {
+    if (!/(^|\.)figma\.com$/.test(new URL(e.origin).hostname)) return;
+    const m = e.data && e.data.pluginMessage;
+    if (m && m.type === 'jobs') rodarJobs(m.jobs);
+  };
+  enviar({ type: 'ready' });
+} else {
+  // modo teste no navegador
+  $('teste').hidden = false;
+  status('Modo teste: escolha imagens');
+  $('arq').onchange = async (ev) => {
+    try {
+      await carregarModelo();
+      for (const f of ev.target.files) {
+        status('Removendo o fundo… ' + f.name); progresso(null);
+        const t0 = performance.now();
+        const png = await removerFundo(new Uint8Array(await f.arrayBuffer()));
+        const ms = Math.round(performance.now() - t0);
+        $('tempo').textContent += `${f.name}: ${ms} ms  `;
+        for (const src of [URL.createObjectURL(f), URL.createObjectURL(new Blob([png], { type: 'image/png' }))]) {
+          const im = document.createElement('img'); im.src = src; $('saida').appendChild(im);
+        }
+        window.__ultimo = png;
+      }
+      status('Pronto'); progresso(100);
+    } catch (e) { console.error(e); status('Erro: ' + e.message); }
+  };
+  window.__testar = async (url) => {
+    await carregarModelo();
+    const b = new Uint8Array(await (await fetch(url)).arrayBuffer());
+    const t0 = performance.now();
+    const png = await removerFundo(b);
+    const ms = Math.round(performance.now() - t0);
+    const im = document.createElement('img'); im.src = URL.createObjectURL(new Blob([png], { type: 'image/png' })); $('saida').appendChild(im);
+    return { ms, bytes: png.length };
+  };
+}
+</script>
+</body>
+</html>
